@@ -89,23 +89,51 @@ class GTVBAODenoiseNode extends GTVBAONodeBase {
 		this._fragmentInputs = null;
 		this._logarithmicDepthBuffer = false;
 		this._fragmentLinearDepthNode = null;
+		this._disposed = false;
+		this._aoOwner = null;
+		// Join the GTVBAONode that owns the AO texture this pass reads so a
+		// preset switch reconciles this target (and the depth-MIP variant it
+		// samples) in the same synchronous step, and AO disposal releases the
+		// default noise texture and this target with the rest of the pipeline.
+		// The PassTextureNode created by aoNode.getTextureNode() points back at
+		// the AO node; linearDepthSource covers denoisers fed another texture
+		// node but sharing the AO's MIP chain.
+		const aoOwner = textureNode?.passNode ?? options.linearDepthSource ?? null;
+		if ( aoOwner !== null && typeof aoOwner.registerDenoiseNode === 'function' ) {
+			this._aoOwner = aoOwner;
+			aoOwner.registerDenoiseNode( this );
+		}
 	}
 	get normalEncoding() {
 		return this._normalEncoding;
 	}
-	updateBefore( frame ) {
-		this._updateDenoiseRotationIndex( frame.frameId ?? 0 );
+	// Resize the denoise target to an explicit AO resolution. Called by the
+	// owning GTVBAONode while reconciling a preset change; updateBefore derives
+	// the same size from the source texture so standalone usage keeps working.
+	setSize( width, height ) {
+		const nextWidth = Math.max( 1, Math.round( width ) );
+		const nextHeight = Math.max( 1, Math.round( height ) );
+		if ( this._lastSize.width === nextWidth && this._lastSize.height === nextHeight ) return;
+		this._lastSize.width = nextWidth;
+		this._lastSize.height = nextHeight;
+		this._resolution.value.set( nextWidth, nextHeight );
+		this._denoiseRenderTarget.setSize( nextWidth, nextHeight );
+	}
+	// Bring the fragment's depth-MIP input and the render target in line with
+	// the current AO texture/variant. Safe to call at change time (before the
+	// next frame's updateBefore) and from updateBefore itself.
+	syncConfiguration() {
+		if ( this._disposed ) return;
 		// Rebuild when the AO source or its useDepthMips variant changes.
 		if ( this._fragmentContext !== null && this._fragmentLinearDepthNode !== this._getLinearDepthNode() ) this._refreshMaterialFragmentNode();
-		const map = this.textureNode.value;
-		const width = Math.max( 1, map.image.width );
-		const height = Math.max( 1, map.image.height );
-		if ( this._lastSize.width !== width || this._lastSize.height !== height ) {
-			this._lastSize.width = width;
-			this._lastSize.height = height;
-			this._resolution.value.set( width, height );
-			this._denoiseRenderTarget.setSize( width, height );
-		}
+		const map = this.textureNode?.value;
+		const width = Math.max( 1, map?.image?.width ?? this._lastSize.width ?? 1 );
+		const height = Math.max( 1, map?.image?.height ?? this._lastSize.height ?? 1 );
+		this.setSize( width, height );
+	}
+	updateBefore( frame ) {
+		this._updateDenoiseRotationIndex( frame.frameId ?? 0 );
+		this.syncConfiguration();
 		const { renderer } = frame;
 		_rendererState = RendererUtils.resetRendererState( renderer, _rendererState );
 		_quadMesh.material = this._material;
@@ -115,6 +143,11 @@ class GTVBAODenoiseNode extends GTVBAONodeBase {
 		RendererUtils.restoreRendererState( renderer, _rendererState );
 	}
 	dispose() {
+		if ( this._disposed ) return;
+		this._disposed = true;
+		if ( this._aoOwner !== null && typeof this._aoOwner.unregisterDenoiseNode === 'function' ) {
+			this._aoOwner.unregisterDenoiseNode( this );
+		}
 		this._defaultNoiseTexture?.dispose();
 		this._denoiseRenderTarget.dispose();
 		this._material.dispose();

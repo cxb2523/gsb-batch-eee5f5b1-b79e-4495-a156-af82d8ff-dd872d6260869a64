@@ -63,7 +63,7 @@ class GTVBAONode extends GTVBAONodeBase {
 			}
 		);
 		this.useTemporalFiltering = options.useTemporalFiltering ?? true;
-		this.resolutionScale = options.resolutionScale ?? 1;
+		this._resolutionScale = options.resolutionScale ?? 1;
 		// Consumers built through createDepthAwareAo upsample the reduced-resolution
 		// AO by depth; the uniform gates it per frame, since it needs the linear-depth
 		// MIPs and does nothing useful at full resolution.
@@ -110,6 +110,54 @@ class GTVBAONode extends GTVBAONodeBase {
 		// runs at AO resolution (its radius is in AO texels) before the bilinear upscale.
 		this._textureNode = passTexture( this, this._getActiveRenderTarget().texture );
 		this._lastSize = { aoWidth: 0, aoHeight: 0, projectionScale: - 1, targetIsDebug: null };
+		// Last drawing-buffer size fed to setSize(); the configuration
+		// reconciliation re-derives AO/MIP/consumer sizes from it whenever a
+		// preset knob changes, so the pipeline does not wait a frame.
+		this._viewportWidth = 0;
+		this._viewportHeight = 0;
+		// Denoise nodes whose targets must follow the AO texture size and whose
+		// lifetime is tied to this node (auto-registered by GTVBAODenoiseNode
+		// wired to this node's texture/MIP source, or explicitly via
+		// registerDenoiseNode).
+		this._denoiseConsumers = new Set();
+		this._disposed = false;
+		this._reconcileConfiguration();
+	}
+	get resolutionScale() {
+		return this._resolutionScale;
+	}
+	set resolutionScale( value ) {
+		this._resolutionScale = value;
+		// Preset switches and the GUI bind this property directly; reconcile
+		// immediately instead of leaving stale AO/MIP/denoise sizes until the
+		// next updateBefore. During construction the collaborators do not
+		// exist yet and _reconcileConfiguration() no-ops.
+		this._reconcileConfiguration();
+	}
+	/**
+	 * Attach a GTVBAODenoiseNode so its render target is rebuilt at the AO
+	 * resolution on every configuration reconciliation and released with this
+	 * node. Returns an unsubscribe function.
+	 */
+	registerDenoiseNode( denoiseNode ) {
+		this._denoiseConsumers.add( denoiseNode );
+		this._syncDenoiseConsumer( denoiseNode );
+		return () => this.unregisterDenoiseNode( denoiseNode );
+	}
+	unregisterDenoiseNode( denoiseNode ) {
+		this._denoiseConsumers.delete( denoiseNode );
+	}
+	_syncDenoiseConsumers() {
+		// Snapshot: a consumer's dispose() unregisters itself.
+		for ( const denoiseNode of [ ...this._denoiseConsumers ] ) this._syncDenoiseConsumer( denoiseNode );
+	}
+	_syncDenoiseConsumer( denoiseNode ) {
+		if ( typeof denoiseNode.syncConfiguration === 'function' ) {
+			denoiseNode.syncConfiguration();
+		} else if ( typeof denoiseNode.setSize === 'function' ) {
+			const texture = this._textureNode?.value;
+			denoiseNode.setSize( texture?.image?.width ?? 1, texture?.image?.height ?? 1 );
+		}
 	}
 	setVariantChangeCallback( callback ) {
 		this._onVariantChange = callback;
@@ -129,9 +177,13 @@ class GTVBAONode extends GTVBAONodeBase {
 		}
 	}
 	_markVariantDirty( rebuildMaterial = true ) {
-		// Publish the selected format before consumers rebuild: r186 infers float
-		// for RedFormat and vec4 for RGBAFormat when compiling texture samples.
-		this._textureNode.value = this._getActiveRenderTarget().texture;
+		// Unify sizes and lifecycle before the material rebuild and the change
+		// callback: repoint the shared texture node to the active target (this
+		// also publishes Red vs RGBA for r186's compile-time format inference),
+		// reconcile the depth MIP chain and AO targets, refresh the upsample
+		// gate and resize registered denoise targets. When a batch is open the
+		// final flush reconciles once more with the fully applied preset.
+		this._reconcileConfiguration();
 		if ( this._variantBatchDepth > 0 ) {
 			this._batchedVariantNotify = true;
 			this._batchedVariantRebuild ||= rebuildMaterial;
@@ -204,10 +256,38 @@ class GTVBAONode extends GTVBAONodeBase {
 		return this.useDepthAwareUpsample && this.useDepthMips.value && this.resolutionScale < 1;
 	}
 	setSize( width, height ) {
+		this._viewportWidth = width;
+		this._viewportHeight = height;
+		this._reconcileConfiguration();
+	}
+	// Apply the current resolutionScale / useDepthMips / debugMode configuration
+	// to every size- and lifecycle-dependent part in one synchronous step: the
+	// depth MIP chain (reallocated at AO resolution or returned to its 1x1
+	// placeholders with the old textures disposed), the active AO/debug render
+	// target (and the inactive one shrunk to 1x1), the resolution/projection
+	// uniforms, the depth-aware upsample gate and every registered denoise
+	// target. It runs both from setSize/updateBefore and immediately when a
+	// preset knob changes, so consumers never observe a half-switched pipeline
+	// with released or mismatched textures.
+	_reconcileConfiguration() {
+		if ( this._disposed === true ) return;
+		if ( this._depthPrefilter === undefined || this._aoRenderTarget === undefined || this._textureNode === undefined ) return;
+		const width = this._viewportWidth;
+		const height = this._viewportHeight;
 		const renderTarget = this._getActiveRenderTarget();
 		const targetIsDebug = renderTarget === this._debugRenderTarget;
-		const aoWidth = Math.max( 1, Math.round( width * this.resolutionScale ) );
-		const aoHeight = Math.max( 1, Math.round( height * this.resolutionScale ) );
+		// Bind the shared texture node to the active target before any consumer
+		// runs its own sync.
+		this._textureNode.value = renderTarget.texture;
+		this._updateUpsampleGate();
+		if ( width <= 0 || height <= 0 ) {
+			// No drawing-buffer size has been reported yet; targets and MIPs
+			// stay at their 1x1 placeholders, but consumers follow that binding.
+			this._syncDenoiseConsumers();
+			return;
+		}
+		const aoWidth = Math.max( 1, Math.round( width * this._resolutionScale ) );
+		const aoHeight = Math.max( 1, Math.round( height * this._resolutionScale ) );
 		if ( this.useDepthMips.value ) this._depthPrefilter.setSize( aoWidth, aoHeight, width, height );
 		else this._depthPrefilter.release();
 		const projectionScale = this._camera.projectionMatrix.elements[ 5 ];
@@ -217,7 +297,10 @@ class GTVBAONode extends GTVBAONodeBase {
 			last.aoHeight === aoHeight &&
 			last.projectionScale === projectionScale &&
 			last.targetIsDebug === targetIsDebug
-		) return;
+		) {
+			this._syncDenoiseConsumers();
+			return;
+		}
 		last.aoWidth = aoWidth;
 		last.aoHeight = aoHeight;
 		last.projectionScale = projectionScale;
@@ -227,6 +310,11 @@ class GTVBAONode extends GTVBAONodeBase {
 		const inactiveRenderTarget = targetIsDebug ? this._aoRenderTarget : this._debugRenderTarget;
 		if ( inactiveRenderTarget.width !== 1 || inactiveRenderTarget.height !== 1 ) inactiveRenderTarget.setSize( 1, 1 );
 		this._halfProjScale.value = aoHeight * projectionScale * 0.25;
+		this._textureNode.value = renderTarget.texture;
+		this._syncDenoiseConsumers();
+	}
+	_updateUpsampleGate() {
+		this._upsampleEnabled.value = this.isDepthAwareUpsampleActive() ? 1 : 0;
 	}
 	updateBefore( frame ) {
 		const { renderer } = frame;
@@ -242,7 +330,7 @@ class GTVBAONode extends GTVBAONodeBase {
 			this._temporalOffset.value = 1;
 		}
 		if ( this.useDepthMips.value ) this._depthPrefilter.compute( renderer );
-		this._upsampleEnabled.value = this.isDepthAwareUpsampleActive() ? 1 : 0;
+		this._updateUpsampleGate();
 		const jitterActive = this.useTemporalFiltering === true && this.isDepthAwareUpsampleActive();
 		this._upsampleJitter.value = jitterActive ? this.upsampleJitter : 0;
 		setGtvbaoUpsampleJitterPhase( this._upsampleJitterPhase.value, frame.frameId );
@@ -265,6 +353,17 @@ class GTVBAONode extends GTVBAONodeBase {
 		return this._textureNode;
 	}
 	dispose() {
+		if ( this._disposed ) return;
+		this._disposed = true;
+		// Release denoise consumers first: their targets/default noise and
+		// materials reference the AO texture and depth-MIP nodes whose
+		// resources are torn down below. Snapshot because a consumer's dispose
+		// unregisters itself.
+		const denoiseConsumers = [ ...this._denoiseConsumers ];
+		this._denoiseConsumers.clear();
+		for ( const denoiseNode of denoiseConsumers ) {
+			if ( typeof denoiseNode.dispose === 'function' ) denoiseNode.dispose();
+		}
 		this._depthPrefilter.dispose();
 		this._aoRenderTarget.dispose();
 		this._debugRenderTarget.dispose();

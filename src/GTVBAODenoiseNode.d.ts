@@ -29,6 +29,11 @@ export default class GTVBAODenoiseNode extends Node<"float"> {
 
   getTextureNode(): SampleableTextureNode;
 
+  /** Resize the denoise target to an explicit AO resolution. */
+  setSize(width: number, height: number): void;
+  /** Reconcile the depth-MIP fragment input and target size with the current AO texture/variant. */
+  syncConfiguration(): void;
+
   constructor(
     textureNode: SampleableTextureNode,
     depthNode: SampleableTextureNode,

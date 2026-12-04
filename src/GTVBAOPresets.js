@@ -140,6 +140,13 @@ export function applyGtvbaoPreset( gtvbaoNode, preset, denoiseNode = null ) {
 		gtvbaoNode.useDepthMips.value = resolved.useDepthMips;
 	} );
 	gtvbaoNode.useTemporalFiltering = resolved.temporal;
+	// Link the preset's denoiser to the AO node so its target is rebuilt to
+	// the new AO resolution in the same switch and released with the AO node.
+	// Real GTVBAODenoiseNode instances usually self-register through their
+	// texture/MIP source; this also covers one wired without that link.
+	if ( denoiseNode !== null && typeof gtvbaoNode.registerDenoiseNode === 'function' ) {
+		gtvbaoNode.registerDenoiseNode( denoiseNode );
+	}
 	if ( denoiseNode !== null ) {
 		denoiseNode.radius.value = resolved.denoiseRadius;
 		denoiseNode.useTemporalDenoiseRotation = resolved.temporal && resolved.denoise;

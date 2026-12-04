@@ -1,5 +1,6 @@
 import type { OrthographicCamera, PerspectiveCamera } from "three";
 import type { Node, TextureNode, UniformNode } from "three/webgpu";
+import type GTVBAODenoiseNode from "./GTVBAODenoiseNode.js";
 import type { GTVBAOSectorMeasure } from "./GTVBAOSectorMeasure.js";
 
 export { GTVBAO_SECTOR_MEASURE_OPTIONS } from "./GTVBAOSectorMeasure.js";
@@ -83,6 +84,9 @@ export default class GTVBAONode extends Node<"vec4"> {
   ): Node<"float">;
   isDepthAwareUpsampleActive(): boolean;
   setSize(width: number, height: number): void;
+  /** Attach a denoise consumer: its target follows the AO size and it is disposed with this node. */
+  registerDenoiseNode(denoiseNode: GTVBAODenoiseNode): () => void;
+  unregisterDenoiseNode(denoiseNode: GTVBAODenoiseNode): void;
   dispose(): void;
 }
 
