@@ -3,3 +3,4 @@ export * from './fft/fft2.test';
 export * from './ocean/butterfly.test';
 export * from './ocean/ocean-field.test';
 export * from './ocean/ocean-field-builder.test';
+export * from './renderer/quad-tree-renderer.test';

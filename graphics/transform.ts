@@ -57,7 +57,7 @@ export class Transform {
         this._position,
         this._scale
       );
-      this._dirty = true;
+      this._dirty = false;
     }
     return this._transform;
   }
@@ -76,6 +76,7 @@ export class Transform {
     mat4.targetTo(view, eye, at, [0.0, 1.0, 0.0]);
     mat4.getTranslation(this._position, view);
     mat4.getRotation(this._rotation, view);
+    this._dirty = true;
   }
 
   reset() {

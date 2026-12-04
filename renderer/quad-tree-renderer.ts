@@ -60,37 +60,39 @@ export class QuadTreeOceanRenderer {
   public constructor(private readonly gpu: Gpu) {
     this.shader = this.gpu.createShaderProgram(vs, fs);
     this.worker = new ThreadWorker<ThreadWorkerInput, Mesh>((input) => {
-      const cache: Map<number, Mesh> =
+      const cache: Map<string, Mesh> =
         self['tileOceanRendererCache'] ??
-        (self['tileOceanRendererCache'] = new Map<number, Mesh>());
+        (self['tileOceanRendererCache'] = new Map<string, Mesh>());
+      const key = `${input.tileResolution}:${input.wired}`;
 
-      if (!cache.has(input.tileResolution)) {
-        cache.set(
-          input.tileResolution,
-          createPlane(input.tileResolution, input.wired)
-        );
+      if (!cache.has(key)) {
+        cache.set(key, createPlane(input.tileResolution, input.wired));
       }
 
-      return cache.get(input.tileResolution);
+      return cache.get(key);
     });
 
     this.settings$
       .pipe(
         debounceTime(10),
         distinctUntilChanged(isEqual),
-        switchMap((e: QuadTreeOceanRendererSettings) => this.worker.process(e))
+        switchMap((e: QuadTreeOceanRendererSettings) =>
+          this.worker.process(e).then((mesh) => ({ mesh, settings: e }))
+        )
       )
-      .subscribe((mesh: Mesh) => {
-        if (this.geometry) {
-          this.gpu.destroyGeometry(this.geometry);
-        }
-        const { wired } = this.getSettings();
+      .subscribe(({ mesh, settings }) => {
+        // Create the replacement first, then destroy the superseded
+        // geometry exactly once; never destroy the same object twice.
+        const previous = this.geometry;
         this.geometry = this.gpu.createGeometry(
           mesh,
-          wired
+          settings.wired
             ? WebGL2RenderingContext.LINES
             : WebGL2RenderingContext.TRIANGLES
         );
+        if (previous) {
+          this.gpu.destroyGeometry(previous);
+        }
       });
   }
 
@@ -98,7 +100,7 @@ export class QuadTreeOceanRenderer {
     if (!this.frustum) {
       this.frustum = new Frustum(camera);
     } else {
-      this.frustum.transform(camera.transform);
+      this.frustum.update(camera);
     }
 
     this.gpu.setViewport(

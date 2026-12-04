@@ -1,6 +1,6 @@
 import { glMatrix, vec3 } from 'gl-matrix';
 import { firstValueFrom, fromEvent, Observable, race, throwError } from 'rxjs';
-import { map, switchMap } from 'rxjs/operators';
+import { filter, map, switchMap } from 'rxjs/operators';
 
 import {
   createDisc,
@@ -14,17 +14,24 @@ export interface ThreadWorkerProcedure<I, O> {
   (input: I): O;
 }
 
+interface ThreadWorkerResponse<O> {
+  id: number;
+  result: O;
+}
+
 export class ThreadWorker<I = unknown, O = unknown> {
   private static readonly globals = new Map<string, string>();
   private readonly thread: Worker;
-  private readonly message$: Observable<O>;
+  private readonly message$: Observable<ThreadWorkerResponse<O>>;
   private readonly error$: Observable<any>;
+  private requestId = 0;
 
   constructor(private readonly procedure: ThreadWorkerProcedure<I, O>) {
     this.thread = this.createThread();
-    this.message$ = fromEvent<MessageEvent<O>>(this.thread, 'message').pipe(
-      map((m) => m.data)
-    );
+    this.message$ = fromEvent<MessageEvent<ThreadWorkerResponse<O>>>(
+      this.thread,
+      'message'
+    ).pipe(map((m) => m.data));
     this.error$ = fromEvent(this.thread, 'error').pipe(
       switchMap((e) => throwError(() => e))
     );
@@ -55,8 +62,17 @@ export class ThreadWorker<I = unknown, O = unknown> {
   }
 
   public process(input: I): Promise<O> {
-    this.thread.postMessage(input);
-    return firstValueFrom(race(this.message$, this.error$));
+    const id = ++this.requestId;
+    this.thread.postMessage({ id, input });
+    return firstValueFrom(
+      race(
+        this.message$.pipe(
+          filter((m) => m.id === id),
+          map((m) => m.result)
+        ),
+        this.error$
+      )
+    );
   }
 
   public release(): void {
@@ -72,8 +88,8 @@ export class ThreadWorker<I = unknown, O = unknown> {
     const content = `${globals};
       self.addEventListener('message', (e) => {
         try {
-          const result = (${fn})(e.data);
-          self.postMessage(result);
+          const result = (${fn})(e.data.input);
+          self.postMessage({ id: e.data.id, result: result });
         } catch (e) {
           console.warn('ThreadWorker: ', e);
         }

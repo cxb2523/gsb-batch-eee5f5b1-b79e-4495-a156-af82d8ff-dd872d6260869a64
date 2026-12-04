@@ -50,6 +50,10 @@ export class Frustum {
   private readonly _origin = vec3.create();
 
   constructor(camera: Camera) {
+    this.update(camera);
+  }
+
+  update(camera: Camera) {
     this.initFromCamera(camera);
     this.transform(camera.transform);
   }
